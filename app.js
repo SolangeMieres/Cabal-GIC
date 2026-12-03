@@ -360,6 +360,7 @@ function fusionarPorClave(localArr, remotoArr, getClave) {
 
 async function guardarDatos() {
     if (operadores.length > 0) {
+        _guardadosEnCurso++;
         try {
             const snap = await db.ref('GAC_Sistema').once('value');
             const remoto = snap.val() || {};
@@ -384,6 +385,8 @@ async function guardarDatos() {
                 Swal.fire({ icon: 'error', title: 'No se pudo guardar', text: 'Revisá tu conexión e intentá de nuevo. Si vuelve a pasar, avisale a soporte: ' + (err && err.message || err), timer: 5000, showConfirmButton: false });
             }
             return false;
+        } finally {
+            _guardadosEnCurso--;
         }
     }
     return false;
@@ -394,6 +397,7 @@ async function guardarDatos() {
 // eliminarSesion()/eliminarActividad()/eliminarDefinitivo() tiene que guardar sin fusionar.
 async function guardarDatosForzado() {
     if (operadores.length > 0) {
+        _guardadosEnCurso++;
         try {
             await db.ref('GAC_Sistema').update({ mapaCodigos, operadores, sesiones, actividades, historialAuditoria, reglasNoAplica });
         } catch (err) {
@@ -403,6 +407,8 @@ async function guardarDatosForzado() {
             } else {
                 Swal.fire({ icon: 'error', title: 'No se pudo guardar', text: 'Revisá tu conexión e intentá de nuevo. Si vuelve a pasar, avisale a soporte: ' + (err && err.message || err), timer: 5000, showConfirmButton: false });
             }
+        } finally {
+            _guardadosEnCurso--;
         }
     }
 }
@@ -608,7 +614,25 @@ function registrarAccion(detalle, usuarioEspecial = null) {
     // ejemplo, un eliminarSesion() podría ver "revivido" el registro que acaba de borrar, porque
     // la fusión toma del servidor cualquier id que ya no esté en memoria local. Quien cambia esos
     // datos ya llama a guardarDatos()/guardarDatosForzado() por su cuenta justo después.
-    guardarCampoGAC({ historialAuditoria });
+    //
+    // PERO no se escribe en el acto: cualquier escritura en GAC_Sistema dispara el listener 'value'
+    // en el momento, y ese listener recarga mapaCodigos/operadores/sesiones desde el servidor. Como
+    // casi todas las acciones hacen "cambiar en memoria → registrarAccion() → guardarDatos()", escribir
+    // acá pisaba el cambio recién hecho antes de que se guardara (así se perdían las importaciones de
+    // cursos y los productos nuevos). Por eso la auditoría se guarda un instante después, y si hay un
+    // guardarDatos() en curso, espera a que termine.
+    programarGuardadoAuditoria();
+}
+
+let _guardadosEnCurso = 0;
+let _timerAuditoria = null;
+function programarGuardadoAuditoria(demora = 400) {
+    clearTimeout(_timerAuditoria);
+    _timerAuditoria = setTimeout(() => {
+        if (_guardadosEnCurso > 0) { programarGuardadoAuditoria(300); return; }
+        _timerAuditoria = null;
+        guardarCampoGAC({ historialAuditoria });
+    }, demora);
 }
 
 let _dataListenerAttached = false;
