@@ -3713,17 +3713,26 @@ async function importarCurso() {
         if (exacto) return { op: exacto, exacto: true };
         const pe = palabras(nombreExcel);
         if (!pe.length) return null;
-        let mejor = null, mejorScore = 0, mejorRatio = 0, empate = false;
+        // El Excel viene "NOMBRE APELLIDO": la última palabra suele ser el apellido.
+        const apellidoExcel = pe[pe.length - 1];
+        let mejor = null, mejorClave = null, empate = false;
         opsBusqueda.forEach(o => {
             if (!o.pals.length) return;
             const score = pe.filter(w => o.pals.some(v => palabrasSimilares(w, v))).length;
-            const ratio = score / Math.max(pe.length, o.pals.length);
-            if (score > mejorScore || (score === mejorScore && ratio > mejorRatio)) {
-                mejor = o; mejorScore = score; mejorRatio = ratio; empate = false;
-            } else if (score === mejorScore && ratio === mejorRatio && score > 0) {
-                if (mejor && mejor.op.activo === false && o.op.activo !== false) mejor = o; else empate = true;
-            }
+            if (!score) return;
+            // Desempate: 1) más palabras en común, 2) cubre todo el nombre de la Matriz, 3) coincide el apellido, 4) activo
+            const clave = [
+                score,
+                score / o.pals.length,
+                o.pals.some(v => palabrasSimilares(apellidoExcel, v)) ? 1 : 0,
+                o.op.activo === false ? 0 : 1
+            ];
+            let cmp = 0;
+            if (mejorClave) for (let k = 0; k < clave.length && !cmp; k++) cmp = clave[k] - mejorClave[k];
+            if (!mejorClave || cmp > 0) { mejor = o; mejorClave = clave; empate = false; }
+            else if (cmp === 0) empate = true;
         });
+        const mejorScore = mejorClave ? mejorClave[0] : 0;
         // Se exigen al menos 2 palabras en común (nombre + apellido), o todas si alguno tiene una sola palabra.
         const minimo = Math.min(2, pe.length, mejor ? mejor.pals.length : 2);
         if (!mejor || mejorScore < minimo || empate) return null;
@@ -3745,15 +3754,15 @@ async function importarCurso() {
     let encontrados = [];
     let noEncontrados = [];
     let aproximados = [];
+    let sinCoincidencia = [];
 
     for (let i = 1; i < filas.length; i++) {
         const fila = filas[i];
         if (!fila || !fila[colOperador]) continue;
         const nombreExcel = fila[colOperador].toString().trim();
         const res = buscarOperador(nombreExcel);
-        if (!res) { noEncontrados.push(nombreExcel); continue; }
-        const op = res.op;
-        if (!res.exacto) aproximados.push(`${nombreExcel} → ${op.nombre}`);
+        const op = res ? res.op : null;
+        if (res && !res.exacto) aproximados.push(`${nombreExcel} → ${op.nombre}`);
 
         let porcentajeRaw = colPorcentaje !== -1 ? fila[colPorcentaje] : null;
         let porcentajeNum = (porcentajeRaw !== null && porcentajeRaw !== undefined) ? parseInt(String(porcentajeRaw).replace('%', '').trim(), 10) : NaN;
@@ -3774,35 +3783,68 @@ async function importarCurso() {
             }
         });
 
-        encontrados.push({
+        const registroFila = {
             op,
+            nombreExcel,
             fecha: normalizarFecha(tieneFechaFin ? fechaFinRaw : (fila[colFechaIni] || datos.hasta || datos.desde || fechaHoy)),
             porcentaje: completado ? String(porcentajeNum) : 'N/A',
             observacion: incorrectas.join('\n'),
             completado
-        });
+        };
+        if (op) encontrados.push(registroFila);
+        else { noEncontrados.push(nombreExcel); sinCoincidencia.push(registroFila); }
     }
 
-    if (encontrados.length === 0) {
+    if (encontrados.length === 0 && sinCoincidencia.length === 0) {
         Swal.fire('Sin coincidencias', 'No encontré ningún operador del Excel en el sistema. Revisá que los nombres coincidan con la Matriz.', 'warning');
         return;
     }
 
-    let htmlPrev = `<div style="text-align:left; font-size:12px; max-height:300px; overflow-y:auto;">
+    const escHtml = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const nombresOrdenados = operadores.filter(o => o.activo !== false).map(o => o.nombre).sort((a, b) => a.localeCompare(b));
+    const sugeridosPara = (nombreExcel) => {
+        const pe = palabras(nombreExcel);
+        return opsBusqueda
+            .filter(o => o.op.activo !== false && pe.some(w => o.pals.some(v => palabrasSimilares(w, v))))
+            .map(o => o.op.nombre).sort((a, b) => a.localeCompare(b)).slice(0, 15);
+    };
+
+    let htmlPrev = `<div style="text-align:left; font-size:12px; max-height:380px; overflow-y:auto;">
         <p><b>${encontrados.length}</b> operadores encontrados, <b>${noEncontrados.length}</b> no encontrados.</p>
-        ${noEncontrados.length > 0 ? `<p style="color:#e74c3c;">No encontrados (revisá el nombre en la Matriz): ${noEncontrados.join(', ')}</p>` : ''}
+        ${sinCoincidencia.length > 0 ? `<div style="background:#fdecea; border:1px solid #f5c6cb; border-radius:5px; padding:8px; margin:6px 0;">
+            <p style="color:#c0392b; margin:0 0 6px;"><b>No encontrados:</b> si es alguien de la Matriz con otro nombre, elegilo en la lista; si no, dejalo en "No cargar".</p>
+            ${sinCoincidencia.map((c, i) => `<div style="display:flex; align-items:center; gap:6px; margin-bottom:4px;">
+                <span style="flex:1; font-weight:bold;">${escHtml(c.nombreExcel)}</span>
+                <select id="imp-asig-${i}" style="flex:1.3; padding:3px; font-size:12px;">
+                    <option value="">— No cargar —</option>
+                    ${sugeridosPara(c.nombreExcel).length ? `<optgroup label="Sugeridos (mismo apellido o nombre)">${sugeridosPara(c.nombreExcel).map(n => `<option value="${escHtml(n)}">${escHtml(n)}</option>`).join('')}</optgroup>` : ''}
+                    <optgroup label="Todos los operadores">${nombresOrdenados.map(n => `<option value="${escHtml(n)}">${escHtml(n)}</option>`).join('')}</optgroup>
+                </select></div>`).join('')}
+        </div>` : ''}
         ${aproximados.length > 0 ? `<details style="margin-top:6px;"><summary style="cursor:pointer; color:#2c3e50;"><b>${aproximados.length}</b> encontrados con el nombre en otro orden o con diferencias leves (revisalos)</summary><div style="color:#555; margin-top:4px;">${aproximados.join('<br>')}</div></details>` : ''}
     </div>`;
 
-    const { isConfirmed } = await Swal.fire({
+    const { isConfirmed, value: asignados } = await Swal.fire({
         title: `Importar: ${datos.curso}`,
         html: htmlPrev,
-        width: '600px',
+        width: '650px',
         showCancelButton: true,
-        confirmButtonText: `✅ Cargar ${encontrados.length} operadores`,
-        allowOutsideClick: false
+        confirmButtonText: `✅ Cargar ${encontrados.length} operadores${sinCoincidencia.length ? " + los que asignes" : ""}`,
+        allowOutsideClick: false,
+        preConfirm: () => sinCoincidencia.map((c, i) => {
+            const sel = document.getElementById(`imp-asig-${i}`);
+            return sel ? sel.value : '';
+        })
     });
     if (!isConfirmed) return;
+    (asignados || []).forEach((nombreOp, i) => {
+        if (!nombreOp) return;
+        const op = operadores.find(o => o.nombre === nombreOp);
+        if (!op) return;
+        encontrados.push({ ...sinCoincidencia[i], op });
+        noEncontrados = noEncontrados.filter(n => n !== sinCoincidencia[i].nombreExcel);
+    });
+    if (encontrados.length === 0) return;
 
     encontrados.forEach(c => {
         upsertHistorial(c.op, datos.curso, {
