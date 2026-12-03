@@ -1431,7 +1431,87 @@ async function editarHistorialCapacitacion(nombre, cursoNombre) {
 let buscador = document.getElementById("buscador");
 if(buscador) { buscador.addEventListener("input", function(){ let texto = this.value.toLowerCase(); document.querySelectorAll("#tabla tbody tr").forEach(fila => { fila.style.display = fila.innerText.toLowerCase().includes(texto) ? "" : "none"; }); }); }
 
-async function agregarProducto() { const { value: formValues } = await Swal.fire({ title: 'Nuevo Producto', html: '<input id="swal-input1" class="swal2-input" placeholder="Nombre">' + '<input id="swal-input2" class="swal2-input" placeholder="Código">', focusConfirm: false, showCancelButton: true, preConfirm: () => { return { producto: document.getElementById('swal-input1').value.trim().toUpperCase(), codigo: document.getElementById('swal-input2').value.trim().toUpperCase() }; } }); if (formValues && formValues.producto) { mapaCodigos[formValues.codigo] = formValues.producto; registrarAccion(`Creó un nuevo producto: ${formValues.producto}`); guardarDatos(); } }
+/* ================== 📦 PRODUCTOS Y CÓDIGOS ==================
+   OJO con el orden: registrarAccion() escribe la auditoría en Firebase y eso dispara al instante el
+   listener 'value', que vuelve a cargar mapaCodigos/operadores desde el servidor. Si se modifica la
+   memoria ANTES de registrarAccion() y se guarda DESPUÉS, el cambio se pierde (pasaba con "Agregar
+   Producto" y "Renombrar"). Por eso acá primero se guarda en Firebase y recién después se audita. */
+const CODIGO_INVALIDO = /[.#$\/\[\]\s]/;
+function refrescarProductosUI() {
+    cursos = [...new Set(Object.values(mapaCodigos))];
+    try { crearEncabezado(); actualizarFiltros(); crearTabla(); actualizarDashboard(); } catch (e) { console.warn(e); }
+}
+function opcionesCodigos() {
+    const opc = {};
+    Object.keys(mapaCodigos).sort().forEach(c => { opc[c] = `${c} — ${mapaCodigos[c]}`; });
+    return opc;
+}
+async function agregarProducto() {
+    const escH = (t) => String(t).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+    const productos = [...new Set(Object.values(mapaCodigos))].sort();
+    const { value: formValues } = await Swal.fire({
+        title: 'Nuevo Producto / Código',
+        html: `<p style="font-size:12px; color:#7f8c8d; margin:0 0 6px;">Para sumar un código a un producto que ya existe, elegilo de la lista al escribir el nombre.</p>
+            <input id="swal-input1" class="swal2-input" placeholder="Nombre del producto" list="lista-productos-existentes">
+            <datalist id="lista-productos-existentes">${productos.map(p => `<option value="${escH(p)}">`).join('')}</datalist>
+            <input id="swal-input2" class="swal2-input" placeholder="Código (ej: CE00000201)">`,
+        focusConfirm: false, showCancelButton: true,
+        preConfirm: () => {
+            const producto = document.getElementById('swal-input1').value.trim().toUpperCase();
+            const codigo = document.getElementById('swal-input2').value.trim().toUpperCase();
+            if (!producto) { Swal.showValidationMessage('Ingresá el nombre del producto.'); return false; }
+            if (!codigo) { Swal.showValidationMessage('Ingresá el código.'); return false; }
+            if (CODIGO_INVALIDO.test(codigo)) { Swal.showValidationMessage('El código no puede tener espacios ni . # $ / [ ]'); return false; }
+            if (mapaCodigos[codigo]) { Swal.showValidationMessage(`El código ${codigo} ya existe (${mapaCodigos[codigo]}). Usá "Gestionar Productos → Editar Código".`); return false; }
+            return { producto, codigo };
+        }
+    });
+    if (!formValues) return;
+    const esNuevo = !productos.includes(formValues.producto);
+    const ok = await guardarCampoGAC({ [`mapaCodigos/${formValues.codigo}`]: formValues.producto });
+    if (!ok) return;
+    mapaCodigos[formValues.codigo] = formValues.producto;
+    refrescarProductosUI();
+    registrarAccion(esNuevo ? `Creó un nuevo producto: ${formValues.producto} (código ${formValues.codigo})` : `Agregó el código ${formValues.codigo} al producto ${formValues.producto}`);
+    Swal.fire({ icon: 'success', title: esNuevo ? 'Producto creado' : 'Código agregado', text: `${formValues.codigo} — ${formValues.producto}`, timer: 2500, showConfirmButton: false });
+}
+
+async function editarCodigoProducto() {
+    const { value: viejo } = await Swal.fire({ title: 'Editar Código', text: 'Elegí el código a modificar', input: 'select', inputOptions: opcionesCodigos(), showCancelButton: true });
+    if (!viejo) return;
+    const producto = mapaCodigos[viejo];
+    let usos = 0;
+    operadores.forEach(op => Object.values(op.estados || {}).forEach(info => (info.historial || []).forEach(h => { if (h.codigo === viejo) usos++; })));
+    const { value: datosNuevo } = await Swal.fire({
+        title: `Nuevo código para ${viejo}`,
+        html: `<p style="font-size:13px; color:#555;">Producto: <b>${producto}</b></p>
+            <input id="swal-codigo-nuevo" class="swal2-input" value="${viejo}">
+            ${usos ? `<label style="display:block; margin-top:10px; font-size:13px;"><input type="checkbox" id="swal-codigo-hist" checked> Actualizar también los <b>${usos}</b> registros ya cargados con ${viejo}</label>` : ''}`,
+        showCancelButton: true, focusConfirm: false,
+        preConfirm: () => {
+            const nuevo = document.getElementById('swal-codigo-nuevo').value.trim().toUpperCase();
+            if (!nuevo) { Swal.showValidationMessage('Ingresá el código.'); return false; }
+            if (CODIGO_INVALIDO.test(nuevo)) { Swal.showValidationMessage('El código no puede tener espacios ni . # $ / [ ]'); return false; }
+            if (nuevo === viejo) { Swal.showValidationMessage('Es el mismo código.'); return false; }
+            if (mapaCodigos[nuevo]) { Swal.showValidationMessage(`El código ${nuevo} ya existe (${mapaCodigos[nuevo]}).`); return false; }
+            const chk = document.getElementById('swal-codigo-hist');
+            return { nuevo, actualizarHistorial: chk ? chk.checked : false };
+        }
+    });
+    if (!datosNuevo) return;
+    const { nuevo, actualizarHistorial } = datosNuevo;
+    const ok = await guardarCampoGAC({ [`mapaCodigos/${nuevo}`]: producto, [`mapaCodigos/${viejo}`]: null });
+    if (!ok) return;
+    mapaCodigos[nuevo] = producto; delete mapaCodigos[viejo];
+    let cambiados = 0;
+    if (actualizarHistorial) {
+        operadores.forEach(op => Object.values(op.estados || {}).forEach(info => (info.historial || []).forEach(h => { if (h.codigo === viejo) { h.codigo = nuevo; cambiados++; } })));
+        if (cambiados) await guardarDatos();
+    }
+    refrescarProductosUI();
+    registrarAccion(`Cambió el código ${viejo} por ${nuevo} (${producto})${cambiados ? ` y actualizó ${cambiados} registros` : ''}`);
+    Swal.fire({ icon: 'success', title: 'Código actualizado', text: `${viejo} → ${nuevo}${cambiados ? ` (${cambiados} registros actualizados)` : ''}`, timer: 3000, showConfirmButton: false });
+}
 
 // Configura qué áreas (MDA/CR) NO aplican a cada producto
 async function configurarNoAplicaPorArea() {
@@ -1471,7 +1551,39 @@ async function configurarNoAplicaPorArea() {
     Swal.fire('Guardado', `Regla de "${producto}" actualizada.`, 'success');
 }
 
-async function gestionarProductos() { const { value: accion } = await Swal.fire({ title: 'Gestión', input: 'select', inputOptions: { 'eliminar': 'Eliminar Código', 'renombrar': 'Renombrar Producto', 'noaplica': '🚫 Configurar "No Aplica" por Área' }, showCancelButton: true }); if (accion === 'noaplica') { await configurarNoAplicaPorArea(); return; } if (accion === 'eliminar') { const { value: codigo } = await Swal.fire({ title: 'Código', input: 'select', inputOptions: mapaCodigos, showCancelButton: true }); if (codigo) { registrarAccion(`Eliminó el código ${codigo} (${mapaCodigos[codigo]})`); delete mapaCodigos[codigo]; guardarDatos(); } } else if (accion === 'renombrar') { let opciones = {}; cursos.forEach(p => opciones[p] = p); const { value: viejo } = await Swal.fire({ title: 'Renombrar', input: 'select', inputOptions: opciones, showCancelButton: true }); if (viejo) { const { value: nuevo } = await Swal.fire({ title: `Nuevo nombre para ${viejo}`, input: 'text', showCancelButton: true }); if (nuevo) { let n = nuevo.trim().toUpperCase(); for (let code in mapaCodigos) { if (mapaCodigos[code] === viejo) mapaCodigos[code] = n; } operadores.forEach(op => { if (op.estados[viejo]) { op.estados[n] = op.estados[viejo]; delete op.estados[viejo]; } }); registrarAccion(`Renombró el producto ${viejo} a ${n}`); guardarDatos(); } } } }
+async function gestionarProductos() {
+    const { value: accion } = await Swal.fire({ title: 'Gestión', input: 'select', inputOptions: { 'editarcodigo': '✏️ Editar Código', 'eliminar': 'Eliminar Código', 'renombrar': 'Renombrar Producto', 'noaplica': '🚫 Configurar "No Aplica" por Área' }, showCancelButton: true });
+    if (accion === 'noaplica') { await configurarNoAplicaPorArea(); return; }
+    if (accion === 'editarcodigo') { await editarCodigoProducto(); return; }
+    if (accion === 'eliminar') {
+        const { value: codigo } = await Swal.fire({ title: 'Código', input: 'select', inputOptions: opcionesCodigos(), showCancelButton: true });
+        if (codigo) {
+            const producto = mapaCodigos[codigo];
+            const ok = await guardarCampoGAC({ [`mapaCodigos/${codigo}`]: null });
+            if (!ok) return;
+            delete mapaCodigos[codigo];
+            refrescarProductosUI();
+            registrarAccion(`Eliminó el código ${codigo} (${producto})`);
+        }
+    } else if (accion === 'renombrar') {
+        let opciones = {}; cursos.forEach(p => opciones[p] = p);
+        const { value: viejo } = await Swal.fire({ title: 'Renombrar', input: 'select', inputOptions: opciones, showCancelButton: true });
+        if (viejo) {
+            const { value: nuevo } = await Swal.fire({ title: `Nuevo nombre para ${viejo}`, input: 'text', inputValue: viejo, showCancelButton: true });
+            if (nuevo) {
+                let n = nuevo.trim().toUpperCase();
+                if (!n || n === viejo) return;
+                for (let code in mapaCodigos) { if (mapaCodigos[code] === viejo) mapaCodigos[code] = n; }
+                operadores.forEach(op => { if (op.estados && op.estados[viejo]) { op.estados[n] = op.estados[viejo]; delete op.estados[viejo]; } });
+                // Se guarda ANTES de auditar (ver comentario arriba) para que el listener no pise el cambio.
+                const ok = await guardarDatos();
+                if (!ok) return;
+                refrescarProductosUI();
+                registrarAccion(`Renombró el producto ${viejo} a ${n}`);
+            }
+        }
+    }
+}
 
 function verReporteCursos() { let reporte = []; let opsActivos = operadores.filter(op => op.activo !== false); cursos.forEach(curso => { let completados = 0; opsActivos.forEach(op => { if (op.estados[curso] && op.estados[curso].estado === "verde") completados++; }); reporte.push({ nombre: curso, cantidad: completados }); }); reporte.sort((a, b) => b.cantidad - a.cantidad); let htmlTabla = `<table style="width:100%; border-collapse:collapse; font-size:14px; text-align:left;"><tr style="background:#f2f2f2; border-bottom:2px solid #ccc;"><th style="padding:8px;">Producto</th><th style="padding:8px; text-align:center;">Capacitados (Activos)</th></tr>`; reporte.forEach(r => { htmlTabla += `<tr style="border-bottom:1px solid #eee;"><td style="padding:8px;">${r.nombre}</td><td style="padding:8px; text-align:center; font-weight:bold; color:${r.cantidad > 0 ? '#2ecc71' : '#e74c3c'}">${r.cantidad}</td></tr>`; }); htmlTabla += `</table>`; Swal.fire({ title: 'Reporte: Capacitados por Producto', html: `<div style="max-height: 400px; overflow-y: auto;">${htmlTabla}</div>`, width: '700px', confirmButtonColor: '#8e44ad', confirmButtonText: 'Cerrar reporte' }); }
 
