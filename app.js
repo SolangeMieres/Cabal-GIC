@@ -156,6 +156,31 @@ function fechaAISO(valor) {
     return s;
 }
 
+// Las sesiones/actividades viejas (importadas de planillas) quedaron guardadas como "31/3/2026"
+// en vez de "2026-03-31", y por eso las tarjetas archivadas mostraban "fecha inválida, editar".
+// Se pasan a formato ISO al leerlas: sólo se cambia el FORMATO de la fecha (día/mes/año), nunca
+// se borra ni se modifica ningún otro dato. Si algo no se reconoce con certeza, queda como está.
+function normalizarFechaDMY(valor) {
+    if (typeof valor !== 'string') return valor;
+    let m = valor.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (!m) return valor;
+    let dia = parseInt(m[1], 10), mes = parseInt(m[2], 10);
+    if (dia < 1 || dia > 31 || mes < 1 || mes > 12) return valor;
+    return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+}
+function normalizarFechasCargadas(listaSesiones, listaActividades) {
+    (listaSesiones || []).forEach(s => {
+        if (!s) return;
+        if (s.fechaInicio) s.fechaInicio = normalizarFechaDMY(s.fechaInicio);
+        if (s.fechaFin) s.fechaFin = normalizarFechaDMY(s.fechaFin);
+    });
+    (listaActividades || []).forEach(a => {
+        if (!a) return;
+        if (a.fecha) a.fecha = normalizarFechaDMY(a.fecha);
+        if (a.fechaHasta) a.fechaHasta = normalizarFechaDMY(a.fechaHasta);
+    });
+}
+
 // Valida que una fecha de un <input type="date"> sea razonable (año de 4 dígitos entre 2015 y 2099).
 // Los inputs nativos a veces guardan años de más dígitos (ej "232026") por un typeo rápido en el selector del navegador.
 function fechaAnioOk(valor) {
@@ -368,6 +393,7 @@ async function guardarDatos() {
             let sesionesFusionadas = fusionarPorClave(sesiones, remoto.sesiones, s => s.id.toString());
             let operadoresFusionados = fusionarPorClave(operadores, remoto.operadores, o => o.nombre);
             let actividadesFusionadas = fusionarPorClave(actividades, remoto.actividades, a => a.id.toString());
+            normalizarFechasCargadas(sesionesFusionadas, actividadesFusionadas);
 
             await db.ref('GAC_Sistema').update({ mapaCodigos, operadores: operadoresFusionados, sesiones: sesionesFusionadas, actividades: actividadesFusionadas, historialAuditoria, reglasNoAplica });
 
@@ -655,6 +681,7 @@ function iniciarEscuchaDatos() {
 
             sesiones = data.sesiones || [];
             actividades = data.actividades || [];
+            normalizarFechasCargadas(sesiones, actividades);
             historialAuditoria = data.historialAuditoria || [];
             reglasNoAplica = data.reglasNoAplica || {};
             bitacoraPlanificacion = data.bitacoraPlanificacion || {};
@@ -2028,7 +2055,7 @@ function renderizarSesiones() {
     sesionesOrdenadas.forEach(sesion => {
       try {
         let esArchivada = (sesion.activa === false);
-        let formatFecha = (f) => f ? (fechaAnioOk(f) ? f.split('-').reverse().join('/') : '⚠️ fecha inválida, editar') : '';
+        let formatFecha = (f) => (f = normalizarFechaDMY(f)) ? (fechaAnioOk(f) ? f.split('-').reverse().join('/') : '⚠️ fecha inválida, editar') : '';
         let estadoReq = sesion.estadoReq || "Pendiente"; 
         let colorFondoReq = esArchivada ? '#f4f6f6' : (estadoReq === 'Finalizado' ? '#e8f8f5' : 'white'); 
         let disableSelect = (!modoEdicion || esArchivada) ? 'disabled' : '';
