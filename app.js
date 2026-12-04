@@ -1233,6 +1233,131 @@ async function limpiarDuplicadosHistorial() {
     Swal.fire('Listo', `Se eliminaron <b>${eliminados}</b> registros duplicados.`, 'success');
 }
 
+/* -------------------- 🧹 BORRAR UN TIPO DE REGISTRO EN UNA COLUMNA -------------------- */
+// Para cuando se cargó por error un tipo (ej. CE y CR) en un producto: borra SOLO los registros
+// de ese tipo en esa columna, en todos los operadores, y deja intactos los demás (ej. VRS).
+// Antes de borrar muestra a quién afecta y descarga un backup automático.
+async function borrarTipoEnColumna() {
+    if (!modoEdicion) { Swal.fire('Sin permiso', 'Activá la edición con tu usuario.', 'info'); return; }
+    const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    let listaCursos = cursos.slice().sort((a, b) => a.localeCompare(b));
+
+    // Paso 1: elegir la columna
+    const { value: curso } = await Swal.fire({
+        title: '🧹 Borrar registros de una columna',
+        html: `<p style="font-size:13px; text-align:left;">Elegí el producto (columna) donde se cargaron registros por error.</p>
+               <select id="btc-curso" class="swal2-select" style="width:100%; margin:0; box-sizing:border-box;">
+               <option value="">-- Elegí un producto --</option>
+               ${listaCursos.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select>`,
+        showCancelButton: true, confirmButtonText: 'Siguiente', cancelButtonText: 'Cancelar', width: 650,
+        preConfirm: () => { let v = document.getElementById('btc-curso').value; if (!v) { Swal.showValidationMessage('Elegí un producto.'); return false; } return v; }
+    });
+    if (!curso) return;
+
+    // Contar qué tipos hay cargados en esa columna
+    let conteo = {};
+    operadores.forEach(op => {
+        let h = op.estados && op.estados[curso] && op.estados[curso].historial;
+        (Array.isArray(h) ? h : []).forEach(r => { let t = (r && r.tipo) || '(sin tipo)'; conteo[t] = (conteo[t] || 0) + 1; });
+    });
+    let tipos = Object.keys(conteo).sort();
+    if (tipos.length === 0) { Swal.fire('Sin registros', `No hay registros cargados en <b>${esc(curso)}</b>.`, 'info'); return; }
+
+    // Paso 2: elegir tipos y (opcional) rango de fechas
+    const { value: filtro } = await Swal.fire({
+        title: esc(curso),
+        html: `<p style="font-size:13px; text-align:left;">Marcá el/los tipos que querés <b>BORRAR</b>. Los que no marques quedan como están.</p>
+               <div style="text-align:left; border:1px solid #ccc; border-radius:5px; padding:10px; background:#fff;">
+               ${tipos.map(t => `<label style="display:block; margin:4px 0; cursor:pointer;"><input type="checkbox" class="btc-tipo" value="${esc(t)}"> <b>${esc(t)}</b> <span style="color:#7f8c8d;">(${conteo[t]} registros)</span></label>`).join('')}
+               </div>
+               <p style="font-size:12px; text-align:left; margin-top:12px;">Opcional: borrar sólo los cargados entre estas fechas (si lo dejás vacío, borra todos los de ese tipo).</p>
+               <div style="display:flex; gap:10px;">
+                 <div style="flex:1; text-align:left;"><label style="font-size:12px;"><b>Desde:</b></label><input type="date" id="btc-desde" class="swal2-input" style="margin:0; width:100%; box-sizing:border-box;"></div>
+                 <div style="flex:1; text-align:left;"><label style="font-size:12px;"><b>Hasta:</b></label><input type="date" id="btc-hasta" class="swal2-input" style="margin:0; width:100%; box-sizing:border-box;"></div>
+               </div>`,
+        showCancelButton: true, confirmButtonText: 'Ver a quiénes afecta', cancelButtonText: 'Cancelar', width: 650,
+        preConfirm: () => {
+            let sel = Array.from(document.querySelectorAll('.btc-tipo:checked')).map(c => c.value);
+            if (sel.length === 0) { Swal.showValidationMessage('Marcá al menos un tipo.'); return false; }
+            let desde = document.getElementById('btc-desde').value, hasta = document.getElementById('btc-hasta').value;
+            if (!fechaAnioOk(desde) || !fechaAnioOk(hasta)) { Swal.showValidationMessage('La fecha no es válida (revisá el año).'); return false; }
+            return { tipos: sel, desde, hasta };
+        }
+    });
+    if (!filtro) return;
+
+    const coincide = (r) => {
+        let t = (r && r.tipo) || '(sin tipo)';
+        if (!filtro.tipos.includes(t)) return false;
+        if (filtro.desde || filtro.hasta) {
+            let f = fechaAISO(r.fecha);
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(f)) return false; // fecha ilegible: no se toca
+            if (filtro.desde && f < filtro.desde) return false;
+            if (filtro.hasta && f > filtro.hasta) return false;
+        }
+        return true;
+    };
+
+    // Vista previa
+    let afectados = [];
+    operadores.forEach(op => {
+        let h = op.estados && op.estados[curso] && op.estados[curso].historial;
+        if (!Array.isArray(h)) return;
+        let borrar = h.filter(coincide);
+        if (borrar.length) afectados.push({ op, borrar, quedan: h.length - borrar.length });
+    });
+    let total = afectados.reduce((s, a) => s + a.borrar.length, 0);
+    if (total === 0) { Swal.fire('Nada para borrar', 'No hay registros que coincidan con lo que elegiste.', 'info'); return; }
+
+    let filas = afectados.map(a => `<tr><td style="padding:3px 6px;">${esc(a.op.nombre)}${a.op.activo === false ? ' <span style="color:#e74c3c;">(baja)</span>' : ''}</td>
+        <td style="padding:3px 6px;">${a.borrar.map(r => `${esc(r.tipo)} ${esc(r.codigo || '')} · ${esc(String(r.fecha || '').split(' ')[0])}`).join('<br>')}</td>
+        <td style="padding:3px 6px; text-align:center;${a.quedan === 0 ? ' color:#c0392b; font-weight:bold;' : ''}">${a.quedan === 0 ? '0 ⚠️' : a.quedan}</td></tr>`).join('');
+    let quedanVacios = afectados.filter(a => a.quedan === 0).length;
+    const { isConfirmed } = await Swal.fire({
+        title: `¿Borrar ${total} registros?`,
+        html: `<p style="font-size:13px;">Producto: <b>${esc(curso)}</b> · Tipos: <b>${filtro.tipos.map(esc).join(', ')}</b>${filtro.desde || filtro.hasta ? ` · Fechas: ${esc(filtro.desde || '…')} a ${esc(filtro.hasta || '…')}` : ''}<br>Operadores afectados: <b>${afectados.length}</b>. Antes de borrar se descarga un backup automático.</p>
+               ${quedanVacios ? `<p style="font-size:13px; color:#c0392b; background:#fdecea; padding:8px; border-radius:5px;">⚠️ <b>${quedanVacios}</b> operador(es) van a quedar <b>sin ningún registro</b> en esta columna (en rojo). Revisá que sea correcto.</p>` : ''}
+               <div style="max-height:320px; overflow-y:auto; border:1px solid #ccc; border-radius:5px;">
+               <table style="width:100%; font-size:12px; border-collapse:collapse; text-align:left;">
+               <thead><tr style="background:#ecf0f1;"><th style="padding:4px 6px;">Operador</th><th style="padding:4px 6px;">Se borra</th><th style="padding:4px 6px;">Quedan</th></tr></thead>
+               <tbody>${filas}</tbody></table></div>`,
+        icon: 'warning', showCancelButton: true, confirmButtonColor: '#c0392b', confirmButtonText: 'Sí, borrar', cancelButtonText: 'Cancelar', width: 750
+    });
+    if (!isConfirmed) return;
+
+    // Backup preventivo
+    try {
+        let blob = new Blob([JSON.stringify({ mapaCodigos, operadores, sesiones, actividades, historialAuditoria }, null, 2)], { type: 'application/json' });
+        let a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+        a.download = `Backup_antes_de_borrar_${new Date().toISOString().split('T')[0]}.json`; a.click();
+    } catch (e) { /* si no se pudo descargar, se sigue: ya se confirmó */ }
+
+    afectados.forEach(a => {
+        let info = a.op.estados[curso];
+        info.historial = info.historial.filter(r => !coincide(r));
+        if (info.historial.length === 0 && info.estado === 'verde') info.estado = 'rojo';
+    });
+
+    registrarAccion(`Borró ${total} registros ${filtro.tipos.join('/')} de "${curso}" (${afectados.length} operadores)`);
+    let ok = await guardarDatos();
+    crearTabla(); actualizarDashboard();
+    if (ok) Swal.fire('Listo', `Se borraron <b>${total}</b> registros de <b>${esc(curso)}</b>.`, 'success');
+}
+
+// Botón en el panel de administración (se agrega desde acá para no tener que tocar el index.html)
+function agregarBotonBorrarTipoEnColumna() {
+    let panel = document.getElementById('panelAdmin');
+    if (!panel || document.getElementById('btnBorrarTipoColumna')) return;
+    let btn = document.createElement('button');
+    btn.id = 'btnBorrarTipoColumna';
+    btn.innerHTML = '🧹 Borrar tipo en una columna';
+    btn.style.cssText = 'background-color: #c0392b; color: white;';
+    btn.onclick = borrarTipoEnColumna;
+    panel.insertBefore(btn, panel.querySelector('button[onclick="descargarBackup()"]') || null);
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', agregarBotonBorrarTipoEnColumna);
+else agregarBotonBorrarTipoEnColumna();
+
 function alternarBajas() {
     mostrarBajas = !mostrarBajas;
     let btn = document.getElementById("btnVerBajas");
